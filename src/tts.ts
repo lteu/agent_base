@@ -1,8 +1,8 @@
 // 本机文字转语音：用 macOS 自带的 `say` 合成，再用 `afconvert` 转成 QQ 富媒体语音
 // 接受的 16k 单声道 WAV。零外部服务 / 零密钥 / 零额外依赖——守护进程正好跑在 mac 上。
 //
-// 选 WAV 而非 SILK：QQ 富媒体语音(file_type:3)接受 silk/wav/mp3/flac，WAV 最省事，
-// 不必引入 SILK 原生编码器。
+// QQ 富媒体语音(file_type:3)接受 silk/wav/mp3/flac，WAV 最省事，不必引入额外编码器。
+// 豆包 TTS 则直接返回 MP3，音质更好、体积更小。
 
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -20,7 +20,8 @@ export const MAX_TTS_CHARS = 200
 // macOS 默认普通话音色；config 里 qq.voice 可覆盖。
 export const DEFAULT_VOICE = 'Tingting'
 
-export type TtsResult = { wav: Buffer; truncated: boolean }
+/** 统一的 TTS 结果类型：audio 为音频二进制，format 标记格式（wav/mp3 等）。 */
+export type TtsResult = { audio: Buffer; format: 'wav' | 'mp3'; truncated: boolean }
 
 /** 把文本合成为 WAV(16k 单声道)。失败抛错，由调用方决定回退文字。 */
 export async function synthesizeWav(text: string, voice = DEFAULT_VOICE): Promise<TtsResult> {
@@ -42,7 +43,7 @@ export async function synthesizeWav(text: string, voice = DEFAULT_VOICE): Promis
     }
     // afconvert → WAVE / 16-bit LE PCM / 16kHz / 单声道
     await exec('afconvert', ['-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', aiff, wav])
-    return { wav: await readFile(wav), truncated }
+    return { audio: await readFile(wav), format: 'wav', truncated }
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {})
   }

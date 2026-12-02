@@ -2,6 +2,7 @@
 // 模型通过 function calling 请求这些工具，由本进程在本地执行后把结果回传。
 
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   readFileSync,
   writeFileSync,
@@ -12,10 +13,25 @@ import {
 } from 'node:fs'
 import { resolve, dirname, relative, sep } from 'node:path'
 import { loadSmtpConfig } from './config.js'
+import { writeToolDebugEvent } from './crashlog.js'
 import { sendMail, type Attachment } from './smtp.js'
 import { getQuotes, formatQuote } from './stocks.js'
 import { termOpen, termSend, termRead, termList, termKill } from './term.js'
-import type { ChatMessage } from './llm.js'
+import {
+  browserOpen,
+  browserGoto,
+  browserSnapshot,
+  browserClick,
+  browserFill,
+  browserSelect,
+  browserPress,
+  browserScreenshot,
+  browserList,
+  browserClose,
+} from './browser.js'
+import { interpretShellCommandResult } from './shell-command-semantics.js'
+import { classifyVerificationCommand, type VerificationCheckKind } from './agent/verification-policy.js'
+import { managedSubagents, type ManagedSubagentResult } from './agent/subagent-manager.js'
 import { PDFParse } from 'pdf-parse'
 import XLSX from 'xlsx'
 import JSZip from 'jszip'
@@ -29,6 +45,58 @@ export type ToolContext = {
   signal?: AbortSignal
   /** 子 agent 递归深度，防止 run_agent 无限自我派生。 */
   depth?: number
+  /** 最近一次 read_file/本进程写入后的文件快照，用于阻止盲写和覆盖外部修改。 */
+  readSnapshots?: Map<string, FileReadSnapshot>
+  /** 同一路径的写操作串行化，防止同一批并发工具互相覆盖。 */
+  fileMutationLocks?: Map<string, Promise<void>>
+  /** 单次执行的内部元数据容器；由结构化包装器创建，不在不同调用间共享。 */
+  executionMeta?: ToolExecutionMeta
+}
+
+export type FileReadSnapshot = {
+  mtimeMs: number
+  size: number
+  sha256: string
+}
+
+type ToolExecutionMeta = {
+  command?: string
+  exitCode?: number
+  commandIsError?: boolean
+  timedOut?: boolean
+  cancelled?: boolean
+  httpStatus?: number
+  fetchAttempts?: number
+  fetchError?: string
+  fetchErrorCode?: string
+  fetchCancelled?: boolean
+  readSnapshot?: FileReadSnapshot
+}
+
+export type ToolEvidence = {
+  kind: 'file_read' | 'file_write' | 'file_edit' | 'command' | 'test' | 'http' | 'legacy'
+  path?: string
+  bytes?: number
+  replacements?: number
+  command?: string
+  exitCode?: number
+  checkKind?: VerificationCheckKind
+  statusCode?: number
+  attempts?: number
+}
+
+export type ToolResult = {
+  ok: boolean
+  output: string
+  error?: {
+    code: string
+    /** 给模型和调试日志的完整错误。 */
+    message: string
+    /** 给普通 UI 的稳定摘要；省略时直接显示 message。 */
+    userMessage?: string
+  }
+  evidence?: ToolEvidence
+  durationMs: number
 }
 
 // 遍历/检索时跳过的目录，避免把 node_modules、.git 等翻个底朝天。
@@ -48,6 +116,39 @@ const MIME_TYPES: Record<string, string> = {
   csv: 'text/csv',
   json: 'application/json',
   zip: 'application/zip',
+}
+
+const WEB_FETCH_MAX_ATTEMPTS = 3
+const WEB_FETCH_RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504])
+
+function fetchErrorDetails(error: unknown): { message: string; code?: string } {
+  const messages: string[] = []
+  let code: string | undefined
+  let current: unknown = error
+  const seen = new Set<unknown>()
+
+  for (let depth = 0; current && depth < 4 && !seen.has(current); depth++) {
+    seen.add(current)
+    if (current instanceof Error && current.message && !messages.includes(current.message)) {
+      messages.push(current.message)
+    }
+    if (typeof current === 'object') {
+      const record = current as Record<string, unknown>
+      if (!code && typeof record.code === 'string') code = record.code
+      current = record.cause
+    } else {
+      break
+    }
+  }
+
+  return {
+    message: (messages.join(': ') || String(error)) + (code ? ` [${code}]` : ''),
+    code,
+  }
+}
+
+function waitForWebFetchRetry(attempt: number): Promise<void> {
+  return new Promise(resolveWait => setTimeout(resolveWait, 300 * attempt))
 }
 function guessMime(path: string): string {
   const ext = path.split('.').pop()?.toLowerCase() ?? ''
@@ -321,12 +422,14 @@ export const TOOL_SCHEMAS = [
     function: {
       name: 'run_agent',
       description:
-        '派生一个子 agent 独立完成一项较复杂的子任务（它自带全套本地工具，会自己读写文件、跑命令、检索代码），完成后返回结果摘要。适合「调研/多步骤搜索」这类需要展开但你只想要结论的工作。',
+        '启动或续跑一个受管子 agent。每个新 agent 拥有独立上下文和默认 200 步预算，并返回 agent_id、完成状态和结果；达到上限时用同一 agent_id 续跑。用户要求并行时，必须在同一条 assistant 消息中发出多个 run_agent 调用。',
       parameters: {
         type: 'object',
         properties: {
           description: { type: 'string', description: '子任务的简短描述（3-5 个词）' },
           prompt: { type: 'string', description: '交给子 agent 的完整任务说明' },
+          agent_id: { type: 'string', description: '可选：续跑先前子 agent 时传回它的 agent_id；新任务不要传' },
+          max_steps: { type: 'number', description: '本次最多运行步数，默认 200，范围 1-500' },
         },
         required: ['description', 'prompt'],
       },
@@ -434,6 +537,158 @@ export const TOOL_SCHEMAS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_open',
+      description:
+        '开一个具名浏览器会话（真实 Chromium 窗口），可选直接打开某个网址。同名会话已存在则不重开。' +
+        '打开后会返回当前页面的可交互元素快照（每个元素带一个 ref，如 e1、e2），后续点击/填写都靠这个 ref 定位。' +
+        '用于「打开某个网站/帮我在网页上填表/点一下某个按钮」这类需要真实操作浏览器的需求。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '会话名（自取，如 form、login）' },
+          url: { type: 'string', description: '可选：打开后立即导航到的网址' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_goto',
+      description: '让已有浏览器会话跳转到某个网址，返回跳转后页面的可交互元素快照。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '会话名（browser_open 时取的名字）' },
+          url: { type: 'string', description: '要跳转到的网址' },
+        },
+        required: ['name', 'url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_snapshot',
+      description:
+        '重新扫描某个浏览器会话当前页面，返回最新的可交互元素快照（ref 列表）。' +
+        '你看不到页面截图，只能靠这份文本判断页面上有什么；点击/填写前必须先有一份该会话的最新快照，' +
+        '页面因 JS 操作发生变化（如弹出下拉、展开面板）但没有跳转网址时，用它刷新。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '会话名' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_click',
+      description: '点击某个浏览器会话里、快照给出的某个 ref 对应的元素（如按钮、链接）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '会话名' },
+          ref: { type: 'string', description: '快照里的元素引用，如 e3' },
+        },
+        required: ['name', 'ref'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_fill',
+      description: '在某个浏览器会话里、快照给出的某个 ref 对应的输入框/文本域中填入文字（会先清空原有内容）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '会话名' },
+          ref: { type: 'string', description: '快照里的元素引用，如 e3' },
+          value: { type: 'string', description: '要填入的文字' },
+        },
+        required: ['name', 'ref', 'value'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_select',
+      description: '在某个浏览器会话里、快照给出的某个下拉框（select）ref 中选中一个选项（按显示文字匹配）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '会话名' },
+          ref: { type: 'string', description: '快照里的下拉框元素引用，如 e5' },
+          value: { type: 'string', description: '要选中的选项文字' },
+        },
+        required: ['name', 'ref', 'value'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_press',
+      description:
+        '在某个浏览器会话里按下一个键盘按键，如 Enter（提交表单）、Escape（关闭下拉/弹层）、Tab。' +
+        '给了 ref 就在该元素上按，不给 ref 就按在页面当前焦点上。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '会话名' },
+          key: { type: 'string', description: '按键名，如 Enter、Escape、Tab' },
+          ref: { type: 'string', description: '可选：快照里的元素引用，不填则按在当前焦点上' },
+        },
+        required: ['name', 'key'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_screenshot',
+      description: '截取某个浏览器会话当前页面的截图（非全屏，只截页面内容），保存到本地供人查看或后续发送。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '会话名' },
+          path: { type: 'string', description: '保存路径，默认 /tmp/browser-<会话名>.png' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_list',
+      description: '列出当前所有浏览器会话及其当前标题/网址。',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_close',
+      description: '关闭一个浏览器会话（结束对应的 Chromium 窗口）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '会话名' },
+        },
+        required: ['name'],
+      },
+    },
+  },
 ] as const
 
 export type ToolCall = {
@@ -442,9 +697,94 @@ export type ToolCall = {
   arguments: string // JSON 字符串
 }
 
-// 执行单个工具调用，返回给模型看的纯文本结果。
-// ctx 仅 run_agent 这类需要回调模型的工具用得到，其余工具忽略它。
-export async function runTool(
+function fileSnapshot(path: string): FileReadSnapshot {
+  const content = readFileSync(path)
+  const stat = statSync(path)
+  return {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    sha256: createHash('sha256').update(content).digest('hex'),
+  }
+}
+
+function sameSnapshot(a: FileReadSnapshot, b: FileReadSnapshot): boolean {
+  return a.size === b.size && a.sha256 === b.sha256
+}
+
+async function withFileMutationLock<T>(
+  path: string,
+  locks: Map<string, Promise<void>> | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!locks) return fn()
+  const previous = locks.get(path) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>(resolveGate => { release = resolveGate })
+  const tail = previous.then(() => gate)
+  locks.set(path, tail)
+  await previous
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (locks.get(path) === tail) locks.delete(path)
+  }
+}
+
+export function validateToolInput(name: string, args: Record<string, unknown>): string | null {
+  const schema = (TOOL_SCHEMAS as readonly any[]).find(tool => tool.function.name === name)?.function?.parameters
+  if (!schema) return `未知工具: ${name}`
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return '工具参数必须是 JSON 对象'
+
+  for (const required of schema.required ?? []) {
+    if (!(required in args) || args[required] === undefined || args[required] === null) {
+      return `缺少必填参数 ${required}`
+    }
+  }
+  for (const [key, value] of Object.entries(args)) {
+    const expected = schema.properties?.[key]?.type
+    if (!expected || value === undefined || value === null) continue
+    if (expected === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) {
+      return `参数 ${key} 必须是有限数字`
+    }
+    if (expected !== 'number' && typeof value !== expected) return `参数 ${key} 必须是 ${expected}`
+  }
+
+  if (name === 'run_bash' && !String(args.command ?? '').trim()) return 'command 不能为空'
+  if (name === 'edit_file') {
+    if (!String(args.old_string ?? '')) return 'old_string 不能为空'
+    if (args.old_string === args.new_string) return 'old_string 与 new_string 相同，无需修改'
+  }
+  if (name === 'web_fetch' && !/^https?:\/\//i.test(String(args.url ?? ''))) {
+    return 'url 必须以 http:// 或 https:// 开头'
+  }
+  return null
+}
+
+function failedToolResult(
+  code: string,
+  message: string,
+  startedAt: number,
+  userMessage?: string,
+): ToolResult {
+  return {
+    ok: false,
+    output: `错误: ${message}`,
+    error: { code, message, userMessage },
+    durationMs: Date.now() - startedAt,
+  }
+}
+
+export function formatToolResult(result: ToolResult): string {
+  if (result.ok) return result.output
+  const header = `错误[${result.error?.code ?? 'tool_failed'}]: ${result.error?.message ?? '工具执行失败'}`
+  return result.output && result.output !== `错误: ${result.error?.message}`
+    ? `${header}\n${result.output}`
+    : header
+}
+
+// 具体工具的文本执行体。结构化状态、证据和运行前校验由下方导出的 runTool 包装。
+async function runToolText(
   name: string,
   args: Record<string, any>,
   ctx?: ToolContext,
@@ -458,7 +798,16 @@ export async function runTool(
     }
     case 'read_file': {
       const path = resolve(String(args.path))
-      const text = readFileSync(path, 'utf8')
+      const content = readFileSync(path)
+      const stat = statSync(path)
+      if (ctx?.executionMeta) {
+        ctx.executionMeta.readSnapshot = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          sha256: createHash('sha256').update(content).digest('hex'),
+        }
+      }
+      const text = content.toString('utf8')
       return text.length > 20000 ? text.slice(0, 20000) + '\n…（已截断）' : text
     }
     case 'excel_read': {
@@ -520,7 +869,11 @@ export async function runTool(
     }
     case 'run_bash': {
       const command = String(args.command ?? '')
-      if (ctx?.signal?.aborted) return '（已中断，未执行）'
+      if (ctx?.executionMeta) ctx.executionMeta.command = command
+      if (ctx?.signal?.aborted) {
+        if (ctx.executionMeta) ctx.executionMeta.cancelled = true
+        return '（已中断，未执行）'
+      }
       return await new Promise<string>(res => {
         execFile(
           '/bin/sh',
@@ -529,13 +882,32 @@ export async function runTool(
           // 否则长跑脚本（如 python 训练）会一直占着、loop 卡在 await 上，Esc 形同虚设。
           { timeout: 60_000, maxBuffer: 10 * 1024 * 1024, signal: ctx?.signal, killSignal: 'SIGKILL' },
           (err, stdout, stderr) => {
-            const out = [stdout, stderr].filter(Boolean).join('\n').trim()
+            // 输出量不设上限的话，一条命令就可能把整轮上下文撑爆（比如误打印了整个大文件）；
+            // 和 read_file 等工具一样截断，避免单条工具结果拖垮后续模型调用。
+            const cap = (s: string) => (s.length > 20000 ? s.slice(0, 20000) + '\n…（已截断）' : s)
+            const out = cap([stdout, stderr].filter(Boolean).join('\n').trim())
             // 被 Esc 中断（AbortError）：明确告知，别把它当成普通命令失败。
             if (err && (err as any).name === 'AbortError') {
+              if (ctx?.executionMeta) ctx.executionMeta.cancelled = true
               res(`命令已被用户中断${out ? `\n${out}` : ''}`)
             } else if (err && (err as any).code !== 0) {
-              res(`命令退出码 ${(err as any).code ?? 1}\n${out || (err as Error).message}`)
+              const exitCode = typeof (err as any).code === 'number' ? (err as any).code : 1
+              const interpretation = interpretShellCommandResult(command, exitCode)
+              if (ctx?.executionMeta) {
+                ctx.executionMeta.exitCode = exitCode
+                ctx.executionMeta.commandIsError = interpretation.isError
+                ctx.executionMeta.timedOut = Boolean((err as any).killed && (err as any).signal === 'SIGKILL')
+              }
+              if (interpretation.isError) {
+                res(`命令退出码 ${exitCode}\n${out || (err as Error).message}`)
+              } else {
+                res(out || interpretation.message || '(无输出)')
+              }
             } else {
+              if (ctx?.executionMeta) {
+                ctx.executionMeta.exitCode = 0
+                ctx.executionMeta.commandIsError = false
+              }
               res(out || '(无输出)')
             }
           },
@@ -668,56 +1040,84 @@ export async function runTool(
       const url = String(args.url ?? '')
       if (!/^https?:\/\//i.test(url)) return 'url 必须以 http:// 或 https:// 开头'
       const max = Number(args.max_chars) > 0 ? Number(args.max_chars) : 20000
-      try {
-        const res = await fetch(url, {
-          headers: { 'User-Agent': 'ai-cli/0.1 (+local agent)' },
-          signal: AbortSignal.timeout(30_000),
-        })
-        const ctype = res.headers.get('content-type') ?? ''
-        let body = await res.text()
-        if (ctype.includes('html')) {
-          body = body
-            .replace(/<script[\s\S]*?<\/script>/gi, '')
-            .replace(/<style[\s\S]*?<\/style>/gi, '')
-            .replace(/<[^>]+>/g, ' ')
-            .replace(/&nbsp;/g, ' ')
-            .replace(/&amp;/g, '&')
-            .replace(/&lt;/g, '<')
-            .replace(/&gt;/g, '>')
-            .replace(/[ \t]+/g, ' ')
-            .replace(/\n\s*\n\s*\n+/g, '\n\n')
-            .trim()
+      for (let attempt = 1; attempt <= WEB_FETCH_MAX_ATTEMPTS; attempt++) {
+        if (ctx?.executionMeta) ctx.executionMeta.fetchAttempts = attempt
+        try {
+          const timeoutSignal = AbortSignal.timeout(30_000)
+          const signal = ctx?.signal
+            ? AbortSignal.any([ctx.signal, timeoutSignal])
+            : timeoutSignal
+          const res = await fetch(url, {
+            headers: { 'User-Agent': 'ai-cli/0.1 (+local agent)' },
+            signal,
+          })
+          if (ctx?.executionMeta) ctx.executionMeta.httpStatus = res.status
+
+          if (WEB_FETCH_RETRYABLE_STATUS.has(res.status) && attempt < WEB_FETCH_MAX_ATTEMPTS) {
+            await res.body?.cancel().catch(() => undefined)
+            await waitForWebFetchRetry(attempt)
+            continue
+          }
+
+          const ctype = res.headers.get('content-type') ?? ''
+          let body = await res.text()
+          if (ctype.includes('html')) {
+            body = body
+              .replace(/<script[\s\S]*?<\/script>/gi, '')
+              .replace(/<style[\s\S]*?<\/style>/gi, '')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/&nbsp;/g, ' ')
+              .replace(/&amp;/g, '&')
+              .replace(/&lt;/g, '<')
+              .replace(/&gt;/g, '>')
+              .replace(/[ \t]+/g, ' ')
+              .replace(/\n\s*\n\s*\n+/g, '\n\n')
+              .trim()
+          }
+          const head = `HTTP ${res.status} ${ctype}\n`
+          return head + (body.length > max ? body.slice(0, max) + '\n…（已截断）' : body)
+        } catch (error: unknown) {
+          if (ctx?.signal?.aborted) {
+            if (ctx.executionMeta) ctx.executionMeta.fetchCancelled = true
+            return '抓取已中断'
+          }
+
+          const detail = fetchErrorDetails(error)
+          if (attempt < WEB_FETCH_MAX_ATTEMPTS) {
+            await waitForWebFetchRetry(attempt)
+            continue
+          }
+
+          if (ctx?.executionMeta) {
+            ctx.executionMeta.fetchError = detail.message
+            ctx.executionMeta.fetchErrorCode = detail.code
+          }
+          return `抓取失败: ${detail.message}`
         }
-        const head = `HTTP ${res.status} ${ctype}\n`
-        return head + (body.length > max ? body.slice(0, max) + '\n…（已截断）' : body)
-      } catch (e: any) {
-        return `抓取失败: ${e?.message ?? String(e)}`
       }
+      return '抓取失败: 已耗尽重试次数'
     }
     case 'run_agent': {
       if (!ctx) return '当前环境不支持子 agent（缺少模型上下文）'
       if ((ctx.depth ?? 0) >= 2) return '子 agent 嵌套过深，已拒绝继续派生'
       const { runAgent } = await import('./agent/engine.js')
-      const sys =
-        `你是被主 agent 派生的子 agent，需独立完成下面这项子任务，完成后用简洁中文汇报结论。` +
-        `当前工作目录 ${process.cwd()}。你具备全套本地工具（读写/编辑文件、列目录、执行命令、glob/grep 检索、抓网页等），需要时直接调用，不要拒绝本地操作。`
-      const history: ChatMessage[] = [
-        { role: 'system', content: sys },
-        { role: 'user', content: String(args.prompt ?? args.description ?? '') },
-      ]
-      const texts: string[] = []
-      for await (const ev of runAgent(history, {
+      const result = await managedSubagents.run({
+        description: String(args.description ?? ''),
+        prompt: String(args.prompt ?? ''),
+        agentId: args.agent_id == null ? undefined : String(args.agent_id),
+        maxSteps: args.max_steps == null ? undefined : Number(args.max_steps),
+        cwd: process.cwd(),
+      }, (history, maxSteps) => runAgent(history, {
         apiKey: ctx.apiKey,
         model: ctx.model,
         baseURL: ctx.baseURL,
         provider: ctx.provider,
         signal: ctx.signal,
-        maxSteps: 15,
+        maxSteps,
         depth: (ctx.depth ?? 0) + 1,
-      })) {
-        if (ev.type === 'text' && ev.content) texts.push(ev.content)
-      }
-      return texts.join('\n').trim() || '(子 agent 无输出)'
+        verifyLevel: 0, // 子 agent 自行完成并结构化报告；避免递归调用裁判模型
+      }))
+      return JSON.stringify(result, null, 2)
     }
     case 'skill': {
       const { readSkill } = await import('./skills.js')
@@ -770,8 +1170,227 @@ export async function runTool(
         )
       })
     }
+    case 'browser_open':
+      return await browserOpen(String(args.name ?? ''), args.url != null ? String(args.url) : undefined)
+    case 'browser_goto':
+      return await browserGoto(String(args.name ?? ''), String(args.url ?? ''))
+    case 'browser_snapshot':
+      return await browserSnapshot(String(args.name ?? ''))
+    case 'browser_click':
+      return await browserClick(String(args.name ?? ''), String(args.ref ?? ''))
+    case 'browser_fill':
+      return await browserFill(String(args.name ?? ''), String(args.ref ?? ''), String(args.value ?? ''))
+    case 'browser_select':
+      return await browserSelect(String(args.name ?? ''), String(args.ref ?? ''), String(args.value ?? ''))
+    case 'browser_press':
+      return await browserPress(String(args.name ?? ''), String(args.key ?? ''), args.ref != null ? String(args.ref) : undefined)
+    case 'browser_screenshot':
+      return await browserScreenshot(String(args.name ?? ''), args.path != null ? String(args.path) : undefined)
+    case 'browser_list':
+      return await browserList()
+    case 'browser_close':
+      return await browserClose(String(args.name ?? ''))
     default:
       return `未知工具: ${name}`
+  }
+}
+
+/**
+ * 执行内置工具并返回机器可判定的状态与证据。
+ * 给模型看的字符串由 formatToolResult 单独生成，控制流不再依赖输出文案。
+ */
+export async function runTool(
+  name: string,
+  args: Record<string, any>,
+  ctx?: ToolContext,
+): Promise<ToolResult> {
+  const startedAt = Date.now()
+  const validationError = validateToolInput(name, args)
+  if (validationError) {
+    writeToolDebugEvent('tool_input_validation_failed', { toolName: name, error: validationError })
+    return failedToolResult('invalid_input', validationError, startedAt, '工具参数无效')
+  }
+
+  const snapshots = ctx?.readSnapshots ?? new Map<string, FileReadSnapshot>()
+  const locks = ctx?.fileMutationLocks
+  const meta: ToolExecutionMeta = {}
+  const executionContext = ctx ? { ...ctx, readSnapshots: snapshots, executionMeta: meta } : { readSnapshots: snapshots, executionMeta: meta }
+
+  try {
+    if (name === 'read_file') {
+      const path = resolve(String(args.path))
+      const output = await runToolText(name, args, executionContext)
+      const snapshot = meta.readSnapshot ?? fileSnapshot(path)
+      snapshots.set(path, snapshot)
+      return {
+        ok: true,
+        output,
+        evidence: { kind: 'file_read', path, bytes: snapshot.size },
+        durationMs: Date.now() - startedAt,
+      }
+    }
+
+    if (name === 'write_file' || name === 'edit_file') {
+      const path = resolve(String(args.path))
+      return await withFileMutationLock(path, locks, async () => {
+        let before: FileReadSnapshot | null = null
+        try { before = fileSnapshot(path) } catch { /* 新文件 */ }
+
+        if (before) {
+          const known = snapshots.get(path)
+          if (!known) {
+            return failedToolResult(
+              'file_not_read',
+              `修改已有文件前必须先用 read_file 读取：${path}`,
+              startedAt,
+            )
+          }
+          if (!sameSnapshot(known, before)) {
+            return failedToolResult(
+              'stale_file',
+              `文件在读取后已被其他进程修改，请重新 read_file 后再编辑：${path}`,
+              startedAt,
+            )
+          }
+        } else if (name === 'edit_file') {
+          return failedToolResult('file_not_found', `目标文件不存在：${path}`, startedAt)
+        }
+
+        let replacements: number | undefined
+        if (name === 'edit_file') {
+          const text = readFileSync(path, 'utf8')
+          const oldString = String(args.old_string)
+          const count = text.split(oldString).length - 1
+          if (count === 0) return failedToolResult('no_match', `old_string 在 ${path} 中不存在`, startedAt)
+          if (count > 1 && !args.replace_all) {
+            return failedToolResult(
+              'ambiguous_match',
+              `old_string 在文件中出现 ${count} 次；请增加上下文或设置 replace_all=true`,
+              startedAt,
+            )
+          }
+          replacements = args.replace_all ? count : 1
+        }
+
+        const output = await runToolText(name, args, executionContext)
+        const after = fileSnapshot(path)
+        snapshots.set(path, after)
+        return {
+          ok: true,
+          output,
+          evidence: {
+            kind: name === 'write_file' ? 'file_write' : 'file_edit',
+            path,
+            bytes: after.size,
+            replacements,
+          },
+          durationMs: Date.now() - startedAt,
+        }
+      })
+    }
+
+    const output = await runToolText(name, args, executionContext)
+
+    if (name === 'run_agent') {
+      let agentResult: ManagedSubagentResult
+      try {
+        agentResult = JSON.parse(output) as ManagedSubagentResult
+      } catch {
+        return failedToolResult('agent_protocol_error', '子 agent 返回了无效状态数据', startedAt)
+      }
+      const ok = agentResult.status === 'completed'
+      return {
+        ok,
+        output,
+        error: ok ? undefined : {
+          code: `agent_${agentResult.status}`,
+          message: agentResult.message ?? `子 agent 状态：${agentResult.status}`,
+          userMessage: agentResult.status === 'max_steps'
+            ? '子 agent 达到轮次上限，可从原上下文续跑'
+            : `子 agent 未完成：${agentResult.status}`,
+        },
+        evidence: { kind: 'legacy' },
+        durationMs: Date.now() - startedAt,
+      }
+    }
+
+    if (name === 'run_bash') {
+      const command = String(args.command)
+      const checkKind = classifyVerificationCommand(command) ?? undefined
+      const ok = !meta.cancelled && !meta.timedOut && meta.commandIsError !== true
+      const code = meta.cancelled ? 'cancelled' : meta.timedOut ? 'timed_out' : 'non_zero_exit'
+      return {
+        ok,
+        output,
+        error: ok ? undefined : { code, message: output.split('\n')[0] || '命令执行失败' },
+        evidence: {
+          kind: checkKind ? 'test' : 'command',
+          command,
+          exitCode: meta.exitCode,
+          checkKind,
+        },
+        durationMs: Date.now() - startedAt,
+      }
+    }
+
+    if (name === 'web_fetch') {
+      if (meta.fetchCancelled) {
+        return {
+          ok: false,
+          output,
+          error: { code: 'cancelled', message: '网页抓取已取消', userMessage: '网页抓取已取消' },
+          evidence: { kind: 'http', attempts: meta.fetchAttempts },
+          durationMs: Date.now() - startedAt,
+        }
+      }
+      if (meta.fetchError) {
+        let hostname = ''
+        try { hostname = new URL(String(args.url)).hostname } catch { /* 已在输入校验处理 */ }
+        writeToolDebugEvent('web_fetch_failed', {
+          hostname,
+          attempts: meta.fetchAttempts,
+          errorCode: meta.fetchErrorCode,
+          error: meta.fetchError,
+        })
+        return {
+          ok: false,
+          output,
+          error: {
+            code: 'network_error',
+            message: meta.fetchError,
+            userMessage: '网页抓取失败，Agent 将尝试其他方式',
+          },
+          evidence: { kind: 'http', attempts: meta.fetchAttempts },
+          durationMs: Date.now() - startedAt,
+        }
+      }
+
+      const statusCode = meta.httpStatus
+      const ok = statusCode !== undefined && statusCode >= 200 && statusCode < 400
+      return {
+        ok,
+        output,
+        error: ok ? undefined : {
+          code: 'http_error',
+          message: statusCode === undefined ? '网页抓取未返回 HTTP 状态' : `HTTP ${statusCode}`,
+          userMessage: '网页抓取失败，Agent 将尝试其他方式',
+        },
+        evidence: { kind: 'http', statusCode, attempts: meta.fetchAttempts },
+        durationMs: Date.now() - startedAt,
+      }
+    }
+
+    // 尚未逐个结构化的外部/交互工具先统一包装；软失败只在这个兼容层识别。
+    const legacyFailure = summarizeToolFailure(name, output)
+    return {
+      ok: legacyFailure === null,
+      output,
+      error: legacyFailure ? { code: 'legacy_failure', message: legacyFailure } : undefined,
+      evidence: { kind: 'legacy' },
+      durationMs: Date.now() - startedAt,
+    }
+  } catch (error: any) {
+    return failedToolResult('exception', error?.message ?? String(error), startedAt)
   }
 }
 
@@ -822,7 +1441,10 @@ export function summarizeToolFailure(name: string, result: string): string | nul
     return `退出码 ${exit[1]}` + (reason ? `：${clip(reason, 100)}` : '')
   }
   // execTool 捕获的抛错，以及各工具返回的软失败文案（取首行即可）。
-  if (/^错误[:：]/.test(r) || /^(发送失败|抓取失败|无效正则|未找到|路径不存在)/.test(r)) {
+  if (
+    /^错误[:：]/.test(r) ||
+    /^(发送失败|抓取失败|无效正则|未找到|路径不存在|打开浏览器失败|跳转失败|点击失败|填写失败|选择失败|按键失败)/.test(r)
+  ) {
     return clip(r.split('\n')[0], 120)
   }
   return null
@@ -867,7 +1489,9 @@ export function describeToolCall(name: string, args: Record<string, any>): strin
     case 'web_fetch':
       return `抓取 ${args.url}`
     case 'run_agent':
-      return `子 agent：${args.description ?? ''}`
+      return args.agent_id
+        ? `续跑子 agent ${args.agent_id}：${args.description ?? ''}`
+        : `启动子 agent：${args.description ?? ''}`
     case 'skill':
       return `技能 ${args.name ?? ''}`
     case 'term_open':
@@ -880,7 +1504,55 @@ export function describeToolCall(name: string, args: Record<string, any>): strin
       return '列出终端会话'
     case 'term_kill':
       return `结束终端 ${args.name}`
+    case 'browser_open':
+      return args.url ? `开浏览器 ${args.name} ▶ ${args.url}` : `开浏览器 ${args.name}`
+    case 'browser_goto':
+      return `浏览器 ${args.name} 跳转 ${args.url}`
+    case 'browser_snapshot':
+      return `浏览器 ${args.name} 快照`
+    case 'browser_click':
+      return `浏览器 ${args.name} 点击 ${args.ref}`
+    case 'browser_fill':
+      return `浏览器 ${args.name} 填写 ${args.ref}`
+    case 'browser_select':
+      return `浏览器 ${args.name} 选择 ${args.ref}`
+    case 'browser_press':
+      return `浏览器 ${args.name} 按键 ${args.key}`
+    case 'browser_screenshot':
+      return `浏览器 ${args.name} 截图`
+    case 'browser_list':
+      return '列出浏览器会话'
+    case 'browser_close':
+      return `关闭浏览器 ${args.name}`
     default:
       return name
   }
+}
+
+/** 工具结束后的 UI 摘要。默认界面只沉淀这一行，运行中的同一调用由 UI 原地更新。 */
+export function describeToolSuccess(
+  name: string,
+  args: Record<string, any>,
+  result: ToolResult,
+): string {
+  const evidence = result.evidence
+  const details: string[] = []
+  if (evidence?.kind === 'http' && evidence.statusCode !== undefined) {
+    details.push(`HTTP ${evidence.statusCode}`)
+  }
+  if ((evidence?.attempts ?? 0) > 1) {
+    details.push(`${evidence!.attempts} 次尝试`)
+  }
+  const suffix = details.length ? `（${details.join('，')}）` : ''
+  return `✓ ${describeToolCall(name, args)}${suffix}`
+}
+
+/** 失败摘要必须保留调用标题，否则并行调用时“退出码 1”无法对应到原命令。 */
+export function describeToolFailure(
+  name: string,
+  args: Record<string, any>,
+  result: ToolResult,
+): string {
+  const reason = result.error?.userMessage ?? result.error?.message ?? '工具执行失败'
+  return `✗ ${describeToolCall(name, args)} · ${reason}`
 }

@@ -8,13 +8,11 @@
 // 结束行 {code:20000000}；非 0/20000000 的 code 视为出错。
 
 import type { DoubaoTtsConfig } from './config.js'
-import { MAX_TTS_CHARS } from './tts.js'
+import { MAX_TTS_CHARS, type TtsResult } from './tts.js'
 
 const TTS_URL = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional'
 const CODE_CHUNK = 0
 const CODE_DONE = 20000000
-
-export type TtsResult = { wav: Buffer; truncated: boolean }
 
 // resource_id 按 voiceType 推断，且只信实测过的规律：
 // - xxx_uranus_bigtts → seed-tts-2.0（实测）
@@ -43,7 +41,7 @@ function pickVoiceType(text: string, cfg: DoubaoTtsConfig): string | undefined {
 }
 
 /** 用豆包(火山引擎)语音合成大模型把文本转成音频(mp3)。按文本语种选音色，失败抛错由调用方决定回退。 */
-export async function synthesizeDoubaoWav(text: string, cfg: DoubaoTtsConfig): Promise<TtsResult> {
+export async function synthesizeDoubao(text: string, cfg: DoubaoTtsConfig): Promise<TtsResult> {
   if (!cfg.appId || !cfg.token) {
     throw new Error('未配置豆包 TTS。先运行: ai --set-doubao-tts <appid> <token> voice=<voice_type>')
   }
@@ -103,5 +101,5 @@ export async function synthesizeDoubaoWav(text: string, cfg: DoubaoTtsConfig): P
   parseLine(buf)
 
   if (!chunks.length) throw new Error('豆包 TTS 未返回音频数据')
-  return { wav: Buffer.concat(chunks), truncated }
+  return { audio: Buffer.concat(chunks), format: 'mp3', truncated }
 }

@@ -19,11 +19,13 @@ import { resolve, basename } from 'node:path'
 import { runAgent } from '../agent/engine.js'
 import { isStopCommand } from './stopwords.js'
 import { SessionStore, buildSystemPrompt } from '../agent/session.js'
+import { createHistoryTraceContext, traceHistory } from '../agent/history-trace.js'
 import { logChat, resetTopic, writeLogBanner } from '../agent/chatlog.js'
 import { loadConfig, loadQQConfig, loadDoubaoTtsConfig } from '../config.js'
 import { synthesizeWav } from '../tts.js'
-import { synthesizeDoubaoWav } from '../doubao.js'
+import { synthesizeDoubao } from '../doubao.js'
 import { keepAwake } from '../keepawake.js'
+import { formatWorkedFor } from '../duration.js'
 
 type Target = { kind: 'group'; id: string } | { kind: 'c2c'; id: string }
 
@@ -130,7 +132,7 @@ export function startQQ(): void {
   // 每个在跑会话的「最新进度」：begin=任务开始时刻，text/at=最后一条工具进度及其时刻。
   // 用户在任务进行中再发消息时，回这条最新进度（而非干巴巴的「还在处理中」）。
   const progress = new Map<string, { begin: number; text: string; at: number }>()
-  const elapsed = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`)
+  const elapsed = (ms: number) => formatWorkedFor(ms).slice('Worked for '.length)
 
   const authHeader = async () => ({ Authorization: `QQBot ${await tokens.get()}`, 'Content-Type': 'application/json' })
 
@@ -229,13 +231,13 @@ export function startQQ(): void {
     return `已通过 QQ 发送文件：${source}`
   }
 
-  // 发语音：把 WAV 字节以 base64 上传富媒体(file_type:3)拿 file_info，再以 msg_type:3 被动回复。
-  // 与 sendImage 同一套「先传后发」流程，区别只在 file_type 和 msg_type。
-  async function sendVoice(target: Target, msgId: string, wav: Buffer): Promise<boolean> {
+  // 发语音：把音频（wav/mp3 等，QQ 富媒体 file_type:3 均支持）以 base64 上传拿 file_info，再以 msg_type:7 被动回复。
+  // 与 sendImage 同一套「先传后发」流程，区别只在 file_type。
+  async function sendVoice(target: Target, msgId: string, audio: Buffer, format: 'wav' | 'mp3' = 'wav'): Promise<boolean> {
     const up = await fetch(filesUrl(target), {
       method: 'POST',
       headers: await authHeader(),
-      body: JSON.stringify({ file_type: 3, file_data: wav.toString('base64'), srv_send_msg: false }),
+      body: JSON.stringify({ file_type: 3, file_data: audio.toString('base64'), srv_send_msg: false }),
     })
     const upJson: any = await up.json().catch(() => ({}))
     if (!up.ok || !upJson.file_info) {
@@ -255,7 +257,7 @@ export function startQQ(): void {
       console.error(`发语音失败(发送阶段 HTTP ${res.status}): ${body.slice(0, 200)}`)
       return false
     }
-    console.log(`🔊 已发送语音(${wav.length}B)`)
+    console.log(`🔊 已发送语音(${format}, ${audio.length}B)`)
     return true
   }
 
@@ -354,7 +356,8 @@ export function startQQ(): void {
       return
     }
     busy.add(sessionId)
-    progress.set(sessionId, { begin: Date.now(), text: '正在思考…', at: Date.now() })
+    const startedAt = Date.now()
+    progress.set(sessionId, { begin: startedAt, text: '正在思考…', at: startedAt })
     const controller = new AbortController()
     controllers.set(sessionId, controller)
 
@@ -363,6 +366,8 @@ export function startQQ(): void {
     console.log(`← [${target.kind}] ${voiceAtt ? '🎤语音' : '文字'} | 语音回复=${voiceReply} | "${text.slice(0, 40)}"`)
 
     const history = sessions.get(sessionId)
+    const historyTrace = createHistoryTraceContext('qq', sessionId)
+    traceHistory(historyTrace, 'before-user-push', history)
     // 语音回复模式：模型本是纯文本助手，被要求「语音回复」会老实答「我不能语音」，
     // 这句话再被合成成语音发出去就很荒诞。给它一句提示：文字会被自动转语音，
     // 它具备语音能力，直接回答问题本身即可，别声称不能语音。
@@ -370,6 +375,7 @@ export function startQQ(): void {
       ? `${text}\n\n[系统提示：请直接、简洁地回答上面的问题本身。你的文字回答会被系统自动合成为语音发送给用户，因此你具备语音回复能力，切勿回复“没有语音能力/不能语音”之类的话。]`
       : text
     history.push({ role: 'user', content: agentInput })
+    traceHistory(historyTrace, 'after-user-push', history)
     try {
       let said = false
       const answers: string[] = []
@@ -386,6 +392,7 @@ export function startQQ(): void {
               ? sendFile(target, msgId, String(args.path ?? ''))
               : sendImage(target, msgId, String(args.path ?? '')),
         },
+        historyTrace,
       })) {
         // 官方被动回复对单条 msg_id 的回复条数有限制，所以只回「文字结果」，跳过工具进度噪音。
         if (out.type === 'text' && out.content.trim()) {
@@ -401,13 +408,14 @@ export function startQQ(): void {
           said = true
         }
       }
-      // 语音回复：把整段答案合成语音发出。配了豆包就优先用豆包音色，失败时退回本机 say；
+      traceHistory(historyTrace, 'after-run-agent', history)
+      // 语音回复：把整段答案合成语音发出。配了豆包就优先用豆包音色(输出 MP3)，失败时退回本机 say(输出 WAV)；
       // 两个引擎都失败，或语音发送失败/被截断时，补发文字，保证用户总能拿到内容。
       if (voiceReply && answers.length) {
         const full = answers.join('\n')
-        let synth: { wav: Buffer; truncated: boolean } | undefined
+        let synth: { audio: Buffer; format: 'wav' | 'mp3'; truncated: boolean } | undefined
         try {
-          synth = useDoubao ? await synthesizeDoubaoWav(full, doubaoTts) : await synthesizeWav(full, qq.voice)
+          synth = useDoubao ? await synthesizeDoubao(full, doubaoTts) : await synthesizeWav(full, qq.voice)
         } catch (e: any) {
           console.error(`${useDoubao ? '豆包' : '本机'} TTS 合成失败${useDoubao ? '，回退本机 say' : ''}:`, e?.message ?? e)
           if (useDoubao) {
@@ -419,20 +427,23 @@ export function startQQ(): void {
           }
         }
         if (synth) {
-          const ok = await sendVoice(target, msgId, synth.wav)
+          const ok = await sendVoice(target, msgId, synth.audio, synth.format)
           if (!ok || synth.truncated) await sendReply(target, msgId, full)
         } else {
           await sendReply(target, msgId, full)
         }
       }
       if (!said) await sendReply(target, msgId, '(已完成，无文字输出)')
+      await sendReply(target, msgId, formatWorkedFor(Date.now() - startedAt))
       logChat({ channel: 'qq', sessionId, question: text, answer: answers.join('\n') })
       sessions.trim(sessionId)
     } catch (err: any) {
       // 用户主动叫停：已在叫停时反馈过「已停止」，这里只记日志，不再回报“出错”。
       if (controller.signal.aborted) {
+        traceHistory(historyTrace, 'run-agent-aborted', history)
         logChat({ channel: 'qq', sessionId, question: text, answer: '[已中断]' })
       } else {
+        traceHistory(historyTrace, 'run-agent-error', history, { note: err?.message ?? String(err) })
         await sendReply(target, msgId, '⚠ 出错了: ' + (err?.message ?? String(err)))
         logChat({ channel: 'qq', sessionId, question: text, answer: `[错误] ${err?.message ?? String(err)}` })
       }

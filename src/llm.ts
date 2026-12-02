@@ -17,6 +17,15 @@ export type ChatMessage = {
   // assistant 想调用工具时带上；tool 角色回结果时带 tool_call_id
   tool_calls?: RawToolCall[]
   tool_call_id?: string
+  /**
+   * 思考模式（thinking / reasoning）模型本轮产出的思维链。
+   *
+   * 为什么必须存：DeepSeek 思考模式（以及 GLM、豆包等同类实现）规定——只要请求带 tools，
+   * 历史里**所有** assistant 轮的 reasoning_content 都必须原样回传，漏传整轮请求直接 400：
+   *   The `reasoning_content` in the thinking mode must be passed back to the API.
+   * 因此这里只负责「存」，传不传由 sendChatRequest 的回传策略决定。
+   */
+  reasoning_content?: string
 }
 
 export type StreamOptions = {
@@ -26,6 +35,17 @@ export type StreamOptions = {
   /** 服务商显示名，仅用于报错信息（如 "OpenAI"、"通义千问"）；也用于判断是否走 Anthropic 协议。 */
   provider?: string
   signal?: AbortSignal
+  /** 在真正 fetch 前暴露实际 URL 和请求体；调用方负责脱敏与落盘。 */
+  onRequest?: (request: LlmRequestSnapshot) => void
+}
+
+export type LlmRequestSnapshot = {
+  protocol: 'openai-compatible' | 'anthropic'
+  url: string
+  method: 'POST'
+  headers: Record<string, string>
+  /** 与 fetch 实际使用的字符串完全一致。 */
+  body: string
 }
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com'
@@ -51,6 +71,11 @@ export type Completion = {
   content: string
   toolCalls: RawToolCall[]
   finishReason?: string
+  /**
+   * 本轮思维链。undefined = 模型没返回该字段；空串 = 模型返回了但内容为空
+   * （两者要区分：思考模式下「返回了空推理」同样需要原样回传，缺字段则会 400）。
+   */
+  reasoning?: string
 }
 
 // ———————————————————————————————————————————————
@@ -145,6 +170,137 @@ function anthropicURL(baseURL: string): string {
   return `${baseURL}/v1/messages`
 }
 
+function emitRequest(
+  opts: StreamOptions,
+  protocol: LlmRequestSnapshot['protocol'],
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+): void {
+  opts.onRequest?.({ protocol, url, method: 'POST', headers, body })
+}
+
+// ———————————————————————————————————————————————
+// 思考模式（reasoning_content）回传策略
+// ———————————————————————————————————————————————
+//
+// 规则（DeepSeek 思考模式文档）：请求带 tools 时，历史里所有 assistant 轮的
+// reasoning_content 都要原样回传，否则 400 ——
+//   "The `reasoning_content` in the thinking mode must be passed back to the API."
+// 不带 tools 的请求（例如 compact / verify 的一次性摘要）传不传都行，服务端会忽略。
+// 少数兼容实现反过来「见到该字段就报错」，那类情况靠 400 措辞自适应降级（只试错一次）。
+
+/** 思维链回传方式：原样 | 去掉 | 给缺失的 assistant 消息补空串。 */
+type ReasoningPlan = 'as-is' | 'strip' | 'fill-missing'
+
+/** 运行时学到的「这个 baseURL|model 该怎么传」的记忆。 */
+const reasoningStripped = new Set<string>()
+const reasoningNeedsFill = new Set<string>()
+
+function reasoningKey(opts: StreamOptions): string {
+  return `${(opts.baseURL ?? DEFAULT_BASE_URL).replace(/\/$/, '')}|${opts.model}`
+}
+
+/** 环境变量逃生阀：AI_REASONING_PASSTHROUGH=off 彻底不回传，=on 无条件回传，默认 auto。 */
+function reasoningMode(): 'auto' | 'on' | 'off' {
+  const v = (process.env.AI_REASONING_PASSTHROUGH ?? '').trim().toLowerCase()
+  if (v === '0' || v === 'off' || v === 'false' || v === 'no') return 'off'
+  if (v === '1' || v === 'on' || v === 'true' || v === 'yes') return 'on'
+  return 'auto'
+}
+
+/**
+ * 不硬编码任何服务商的黑白名单。
+ *
+ * 曾经的坑：按「官方 DeepSeek 禁止回传」的老文档把 api.deepseek.com 直接归为「必须去掉」，
+ * 结果正好踩中新规则——DeepSeek 思考模式只要请求带 tools，历史里**所有** assistant 轮的
+ * reasoning_content 都必须原样传回（不止工具轮），漏传即 400：
+ *   The `reasoning_content` in the thinking mode must be passed back to the API.
+ * 因此默认一律「有就传」，服务端若真不接受，交给下面的 400 自适应纠偏处理。
+ */
+
+/** 按计划生成要发出去的 messages（永远返回新数组，绝不改动调用方的 history）。 */
+function prepareMessages(messages: ChatMessage[], plan: ReasoningPlan): ChatMessage[] {
+  if (plan === 'as-is') return messages
+  if (plan === 'strip') {
+    return messages.map(m => {
+      if (m.reasoning_content === undefined) return m
+      const { reasoning_content, ...rest } = m
+      return rest
+    })
+  }
+  // fill-missing：思考模式要求「每条 assistant 都带该字段」时，把缺失的补成空串
+  return messages.map(m =>
+    m.role === 'assistant' && m.reasoning_content === undefined ? { ...m, reasoning_content: '' } : m,
+  )
+}
+
+function initialPlan(opts: StreamOptions): ReasoningPlan {
+  const mode = reasoningMode()
+  if (mode === 'off') return 'strip'
+  const key = reasoningKey(opts)
+  if (reasoningStripped.has(key)) return 'strip'
+  if (reasoningNeedsFill.has(key)) return 'fill-missing'
+  return 'as-is'
+}
+
+/**
+ * 依据服务端 400 的实际措辞决定下一步怎么纠偏；认不出来返回 null（照原样报错）。
+ * 纠偏结果记进模块级集合，同一 baseURL|model 后续请求直接按学到的策略走。
+ */
+function repairPlanFor(detail: string, current: ReasoningPlan, key: string): ReasoningPlan | null {
+  if (!/reasoning[_\s-]?content|thinking mode|reasoning content/i.test(detail)) return null
+  const rejects =
+    /unexpected|unknown|unrecognized|unsupported|not allowed|not supported|extra|must not|should not|cannot be|不允许|不支持|多余/i.test(
+      detail,
+    )
+  const demands = /must be passed back|must be provided|must pass|required|missing|缺少|必须/i.test(detail)
+  if (current !== 'strip' && rejects) {
+    reasoningStripped.add(key)
+    return 'strip'
+  }
+  if (current !== 'fill-missing' && demands) {
+    reasoningNeedsFill.add(key)
+    return 'fill-missing'
+  }
+  return null
+}
+
+/**
+ * 发起一次 OpenAI 兼容 /chat/completions 请求，并在服务端对 reasoning_content
+ * 的取舍给出 400 时自动纠偏重试一次（每个 baseURL|model 只试错一次）。
+ * 失败响应体若已被本函数读走，会重新包成一个 Response 返回，调用方照旧 res.text()。
+ */
+async function sendChatRequest(
+  opts: StreamOptions,
+  url: string,
+  headers: Record<string, string>,
+  messages: ChatMessage[],
+  buildBody: (messages: ChatMessage[]) => Record<string, unknown>,
+): Promise<Response> {
+  const key = reasoningKey(opts)
+  const mode = reasoningMode()
+
+  const attempt = async (plan: ReasoningPlan): Promise<Response> => {
+    const body = JSON.stringify(buildBody(prepareMessages(messages, plan)))
+    emitRequest(opts, 'openai-compatible', url, headers, body)
+    return fetch(url, { method: 'POST', headers, body, signal: opts.signal })
+  }
+
+  const plan = initialPlan(opts)
+  const res = await attempt(plan)
+  if (res.ok || mode === 'off' || res.status !== 400) return res
+
+  const detail = await res.text().catch(() => '')
+  const next = repairPlanFor(detail, plan, key)
+  if (!next) return new Response(detail, { status: res.status, statusText: res.statusText })
+
+  const retried = await attempt(next)
+  if (retried.ok) return retried
+  // 纠偏后仍失败：交回真实错误体（该读的已经在 retried 里，直接返回）
+  return retried
+}
+
 /** 把 Anthropic 非流式 /v1/messages 响应体的 content 块解析成 Completion。 */
 function parseAnthropicMessage(json: any): Completion {
   let content = ''
@@ -169,17 +325,22 @@ async function anthropicChatComplete(
 ): Promise<Completion> {
   const baseURL = (opts.baseURL ?? DEFAULT_BASE_URL).replace(/\/$/, '')
   const { system, messages: anthropicMessages } = toAnthropicPayload(messages)
-  const res = await fetch(anthropicURL(baseURL), {
+  const url = anthropicURL(baseURL)
+  const body = {
+    model: opts.model,
+    max_tokens: ANTHROPIC_DEFAULT_MAX_TOKENS,
+    stream: false,
+    ...(system ? { system } : {}),
+    messages: anthropicMessages,
+    ...(opts.tools && opts.tools.length ? { tools: toAnthropicTools(opts.tools) } : {}),
+  }
+  const headers = anthropicHeaders(opts.apiKey)
+  const serializedBody = JSON.stringify(body)
+  emitRequest(opts, 'anthropic', url, headers, serializedBody)
+  const res = await fetch(url, {
     method: 'POST',
-    headers: anthropicHeaders(opts.apiKey),
-    body: JSON.stringify({
-      model: opts.model,
-      max_tokens: ANTHROPIC_DEFAULT_MAX_TOKENS,
-      stream: false,
-      ...(system ? { system } : {}),
-      messages: anthropicMessages,
-      ...(opts.tools && opts.tools.length ? { tools: toAnthropicTools(opts.tools) } : {}),
-    }),
+    headers,
+    body: serializedBody,
     signal: opts.signal,
   })
 
@@ -197,17 +358,22 @@ async function* anthropicStreamCompletion(
 ): AsyncGenerator<StreamPart, Completion, unknown> {
   const baseURL = (opts.baseURL ?? DEFAULT_BASE_URL).replace(/\/$/, '')
   const { system, messages: anthropicMessages } = toAnthropicPayload(messages)
-  const res = await fetch(anthropicURL(baseURL), {
+  const url = anthropicURL(baseURL)
+  const body = {
+    model: opts.model,
+    max_tokens: ANTHROPIC_DEFAULT_MAX_TOKENS,
+    stream: true,
+    ...(system ? { system } : {}),
+    messages: anthropicMessages,
+    ...(opts.tools && opts.tools.length ? { tools: toAnthropicTools(opts.tools) } : {}),
+  }
+  const headers = anthropicHeaders(opts.apiKey)
+  const serializedBody = JSON.stringify(body)
+  emitRequest(opts, 'anthropic', url, headers, serializedBody)
+  const res = await fetch(url, {
     method: 'POST',
-    headers: anthropicHeaders(opts.apiKey),
-    body: JSON.stringify({
-      model: opts.model,
-      max_tokens: ANTHROPIC_DEFAULT_MAX_TOKENS,
-      stream: true,
-      ...(system ? { system } : {}),
-      messages: anthropicMessages,
-      ...(opts.tools && opts.tools.length ? { tools: toAnthropicTools(opts.tools) } : {}),
-    }),
+    headers,
+    body: serializedBody,
     signal: opts.signal,
   })
 
@@ -328,20 +494,17 @@ export async function chatComplete(
   if (isAnthropic(opts)) return anthropicChatComplete(messages, opts)
 
   const baseURL = (opts.baseURL ?? DEFAULT_BASE_URL).replace(/\/$/, '')
-  const res = await fetch(`${baseURL}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${opts.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: opts.model,
-      messages,
-      stream: false,
-      ...(opts.tools && opts.tools.length ? { tools: opts.tools } : {}),
-    }),
-    signal: opts.signal,
-  })
+  const url = `${baseURL}/chat/completions`
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${opts.apiKey}`,
+  }
+  const res = await sendChatRequest(opts, url, headers, messages, msgs => ({
+    model: opts.model,
+    messages: msgs,
+    stream: false,
+    ...(opts.tools && opts.tools.length ? { tools: opts.tools } : {}),
+  }))
 
   if (!res.ok) {
     const detail = await res.text().catch(() => '')
@@ -353,7 +516,15 @@ export async function chatComplete(
   return {
     content: typeof msg.content === 'string' ? msg.content : '',
     toolCalls: Array.isArray(msg.tool_calls) ? msg.tool_calls : [],
+    reasoning: pickReasoning(msg),
   }
+}
+
+/** 从非流式 message 里取出思维链：字段存在即返回（空串也算，区别于「没有」）。 */
+function pickReasoning(msg: any): string | undefined {
+  if (typeof msg?.reasoning_content === 'string') return msg.reasoning_content
+  if (typeof msg?.reasoning === 'string') return msg.reasoning
+  return undefined
 }
 
 // 流式补全产出的事件：文本增量，或「已组装完整」的一次工具调用。
@@ -377,20 +548,17 @@ export async function* streamCompletion(
   if (isAnthropic(opts)) return yield* anthropicStreamCompletion(messages, opts)
 
   const baseURL = (opts.baseURL ?? DEFAULT_BASE_URL).replace(/\/$/, '')
-  const res = await fetch(`${baseURL}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${opts.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: opts.model,
-      messages,
-      stream: true,
-      ...(opts.tools && opts.tools.length ? { tools: opts.tools } : {}),
-    }),
-    signal: opts.signal,
-  })
+  const url = `${baseURL}/chat/completions`
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${opts.apiKey}`,
+  }
+  const res = await sendChatRequest(opts, url, headers, messages, msgs => ({
+    model: opts.model,
+    messages: msgs,
+    stream: true,
+    ...(opts.tools && opts.tools.length ? { tools: opts.tools } : {}),
+  }))
 
   if (!res.ok || !res.body) {
     const detail = await res.text().catch(() => '')
@@ -403,6 +571,9 @@ export async function* streamCompletion(
   let maxIndex = -1
   let content = ''
   let finishReason: string | undefined
+  // 思维链：只累加、按原样存历史，不往 UI 吐（界面上不显示「模型在想什么」）。
+  let reasoning = ''
+  let reasoningSeen = false
 
   // 产出所有 index < upto（'all' 表示全部）且尚未产出的、已完整的工具调用。
   function* flush(upto: number | 'all'): Generator<StreamPart> {
@@ -448,6 +619,15 @@ export async function* streamCompletion(
         content += delta.content
         yield { type: 'text', delta: delta.content }
       }
+      // 思维链增量：字段存在即认为「本次思考模式生效」，哪怕是空串也要标记，
+      // 因为回传时缺字段和空字段在部分服务商眼里是两回事。
+      if (typeof delta.reasoning_content === 'string') {
+        reasoningSeen = true
+        reasoning += delta.reasoning_content
+      } else if (typeof delta.reasoning === 'string') {
+        reasoningSeen = true
+        reasoning += delta.reasoning
+      }
       if (Array.isArray(delta.tool_calls)) {
         for (const tc of delta.tool_calls) {
           const idx: number = tc.index ?? 0
@@ -477,7 +657,7 @@ export async function* streamCompletion(
       type: 'function',
       function: { name: t.name, arguments: t.args },
     }))
-  return { content, toolCalls, finishReason }
+  return { content, toolCalls, finishReason, reasoning: reasoningSeen ? reasoning : undefined }
 }
 
 /**
@@ -491,19 +671,16 @@ export async function* streamChat(
   if (isAnthropic(opts)) return yield* anthropicStreamChat(messages, opts)
 
   const baseURL = (opts.baseURL ?? DEFAULT_BASE_URL).replace(/\/$/, '')
-  const res = await fetch(`${baseURL}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${opts.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: opts.model,
-      messages,
-      stream: true,
-    }),
-    signal: opts.signal,
-  })
+  const url = `${baseURL}/chat/completions`
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${opts.apiKey}`,
+  }
+  const res = await sendChatRequest(opts, url, headers, messages, msgs => ({
+    model: opts.model,
+    messages: msgs,
+    stream: true,
+  }))
 
   if (!res.ok || !res.body) {
     const detail = await res.text().catch(() => '')
